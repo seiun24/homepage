@@ -237,10 +237,10 @@ const SONGS = [
 ];
 
 /* 음원 규칙: audio 폴더에 곡 id와 같은 이름으로 넣으면 자동 재생됩니다.
- *   예) audio/miku-disappearance.mp3, audio/pretender.mp3, audio/subtitle.mp3
- *   (HTML 파일과 같은 폴더에 audio 폴더를 만드세요. 다른 이름이면 SONGS의 audio 값을 직접 수정)
+ *   예) miku-disappearance.mp3, pretender.mp3, subtitle.mp3
+ *   (HTML 파일과 같은 폴더에 mp3를 넣으세요. 다른 이름이면 SONGS의 audio 값을 직접 수정)
  *   yt에 영상 ID를 넣어두면 음원 파일이 없을 때 유튜브로 대체 재생합니다. */
-SONGS.forEach(s=>{ s.audio=s.audio||"audio/"+s.id+".mp3"; s.userAudio=""; });
+SONGS.forEach(s=>{ s.audio=s.audio||s.id+".mp3"; s.userAudio=""; });
 const audio={el:null};
 
 /* =====================================================================
