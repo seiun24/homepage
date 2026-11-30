@@ -1,0 +1,724 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>피탓토 ピタッと</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+</head>
+<body>
+<div id="bga"><div id="yt"></div></div>
+
+<!-- 로비 -->
+<section id="lobby" class="scene on">
+  <div class="topbar">
+    <div class="logo">PITATTO<small>ピタッと · D F J K</small></div>
+    <div class="chip" id="user-chip">GUEST</div>
+  </div>
+  <div class="lobby-body">
+    <div class="songs" id="songs"></div>
+    <div class="detail glass">
+      <div>
+        <h2 id="d-title"></h2>
+        <div class="meta" id="d-meta"></div>
+      </div>
+      <div class="diffs" id="diffs"></div>
+      <div class="best" id="best"></div>
+      <label class="field">🎵 내 음원 파일 선택 (선택 · mp3/ogg/wav · 이 곡에만 적용)
+        <input type="file" id="mp3" accept="audio/*">
+      </label>
+      <div class="row">
+        <label class="field">노트 속도 <b id="speed-label">2.5</b>배속
+          <input type="range" id="speed-slider" min="1" max="5" step="0.5" value="2.5"></label>
+        <label class="field">싱크 오프셋 <b id="offset-label">0</b>ms (+ : 노트를 늦게 판정)
+          <input type="range" id="offset-slider" min="-300" max="300" step="5" value="0"></label>
+      </div>
+      <label class="field">배경 GIF/이미지 (선택한 곡에 적용)
+        <input type="file" id="gif" accept="image/*">
+      </label>
+      <button class="btn primary" id="start">게임 시작</button>
+      <p class="msg" id="note"></p>
+    </div>
+  </div>
+</section>
+
+<!-- 게임 -->
+<section id="game" class="scene">
+  <div id="wrap">
+    <canvas id="cv" width="360" height="640"></canvas>
+    <div id="hud"><span id="hud-score">0</span><span id="hud-speed"></span></div>
+    <button id="gear" class="float-btn" title="ESC">⚙</button>
+    <button id="sound-float" class="float-btn snd" title="M"></button>
+    <div id="pause">
+      <h2 style="margin:0">PAUSE</h2>
+      <label class="field">노트 속도 <b id="pause-speed-label">2.5</b>배속
+        <input type="range" id="pause-speed-slider" min="1" max="5" step="0.5" value="2.5"></label>
+      <label class="field">싱크 오프셋 <b id="pause-offset-label">0</b>ms ( [ / ] 키: ±5ms )
+        <input type="range" id="pause-offset-slider" min="-300" max="300" step="5" value="0"></label>
+      <button class="btn snd"></button>
+      <button class="btn primary" id="resume">계속하기</button>
+      <button class="btn danger" id="quit">나가기</button>
+    </div>
+  </div>
+</section>
+
+<!-- 결과 -->
+<section id="result" class="scene">
+  <div class="glass res-card">
+    <p class="rank" id="rank">S</p>
+    <p class="meta" id="result-title" style="color:var(--muted)"></p>
+    <div class="newrec" id="newrec"></div>
+    <table class="res" id="result-table"></table>
+    <div class="hist" id="hist"></div>
+  </div>
+  <button class="btn primary" id="again">로비로</button>
+</section>
+
+<script>
+/* =====================================================================
+ * 1. 설정
+ * ===================================================================== */
+const CONFIG = {
+  width:360, height:640, laneWidth:90, hitY:540, pxPerSec:300,
+  speed:{min:1,max:5,step:.5,default:2.5},
+  offset:{min:-300,max:300,step:5},
+  countdownMs:700, endPaddingMs:2500, ytTimeoutMs:6000
+};
+
+/* 난이도: 노트 가공 규칙 + 판정 폭 배율 + 체력 증감 */
+const DIFFICULTIES = {
+  /* fill: 간격 중간에 노트 추가 / split: 간격을 N등분해 연타 / minStep: 연타 최소 간격(ms)
+     chord: N번째 노트마다 동시치기 (0=없음) / triple: N번째마다 3키 동시 / extra: 반복 횟수 추가 */
+  EASY:   { fill:false, split:0, minStep:0,  chord:0, triple:0, rounds:1, extra:0, window:1.3, hp:{miss:-6,  bad:-6,  perfect:+6}, mult:0.8 },
+  NORMAL: { fill:true,  split:0, minStep:0,  chord:0, triple:0, rounds:0, extra:0, window:1.0, hp:{miss:-10, bad:-10, perfect:+5}, mult:1.0 },
+  HARD:   { fill:true,  split:3, minStep:120,chord:2, triple:0, rounds:0, extra:0, window:0.85,hp:{miss:-16, bad:-16, perfect:+4}, mult:1.5 },
+  EXPERT: { fill:true,  split:4, minStep:95, chord:1, triple:4, rounds:0, extra:0, window:0.7, hp:{miss:-22, bad:-22, perfect:+3}, mult:2.0 }
+};
+const HP_MAX = 200;
+const BASE_JUDGE = [
+  {name:"PERFECT",key:"P",within:35, color:"#39c5bb",points:1000},
+  {name:"GREAT",  key:"G",within:75, color:"#ffd34d",points:600},
+  {name:"BAD",    key:"B",within:110,color:"#ff8a5c",points:200}
+];
+const BASE_MISS_WINDOW = 110;
+const LANE_KEYS = {d:0,f:1,j:2,k:3};
+const LANE_COLORS = ["#ff7aa8","#7ad0ff","#7ad0ff","#ff7aa8"];
+
+/* =====================================================================
+ * 2. 곡 데이터 (id는 나중에 DB의 song_id로 사용)
+ * ===================================================================== */
+const SONGS = [
+  {id:"miku-disappearance",title:"初音ミクの消失",artist:"cosMo@暴走P · 하츠네 미쿠",bpm:117,rep:1,theme:["#0b4b50","#5a1244"],gif:"",yt:"",
+   chart:[[27423,2],[27957,1],[28514,2],[29605,0],[30186,1],[30697,0],[31184,2],[31695,3],[32183,0],[32694,1],[33205,3],[33692,0],[34203,2],[34714,3],[35201,0],[35689,2],[36200,1],[36711,2],[37198,0],[37686,2],[38197,3],[38684,0],[39195,2],[39683,3],[40194,2],[40681,0],[41192,3],[41703,2],[42191,1],[42701,2],[43189,1],[43700,2],[44188,0],[44698,3],[45186,1],[45697,3],[46184,1],[46695,0],[47183,2],[47694,1],[48205,3],[48692,2],[49203,1],[49691,0],[50202,1],[51688,0],[52198,2],[52686,0],[53197,2],[53685,0],[54195,2],[54683,0],[55194,1],[55681,0],[56192,1],[56703,2],[57191,3],[57702,2],[58189,3],[58677,2],[59188,0],[59699,2],[60186,3],[60697,2],[61185,0],[61695,2],[62183,3],[62694,2],[63205,0],[63692,2],[64180,3],[64691,2],[65202,0],[65689,2],[66200,1],[66688,0],[67686,3],[68197,2],[68685,3],[69195,2],[69683,1],[70194,3],[70682,2],[71192,3],[71680,0],[72191,3],[72678,1],[73189,0],[73700,2],[74188,1],[74699,2],[75186,1],[75674,3],[76185,1],[76696,3],[77183,1],[77694,0],[78182,2],[78692,3],[79180,1],[79691,3],[80179,2],[80689,1],[81200,0],[81688,1],[82199,3],[82686,0],[83197,2],[83708,3],[84196,2],[84683,3],[85194,1],[85682,0],[86192,2],[86703,0],[87191,3],[87679,0],[88189,2],[88700,0],[89188,2],[89699,3],[90186,0],[90697,2],[91185,3],[91696,1],[92183,2],[92694,0],[93205,2],[93693,0],[94203,1],[94691,2],[95202,3],[95689,0],[96200,1],[96688,3],[97199,2],[97686,3],[98197,0],[98708,1],[99196,0],[99683,2],[100194,1],[100705,0],[101193,1],[101703,0],[102191,3],[102702,1],[103189,2],[103700,1],[104188,2],[104699,0],[105210,2],[105697,1],[107694,0],[108182,1],[108693,0],[109203,2],[109691,0],[110202,2],[110690,0],[111200,1],[111688,0],[112199,3],[112686,0],[113197,2],[113685,3],[114196,0],[114683,2],[115194,0],[115682,3],[116193,1],[116703,0],[117191,3],[117679,0],[118190,3],[118700,0],[119188,3],[119699,1],[120186,2],[120697,3],[121185,2],[121696,1],[122183,2],[122694,3],[123182,1],[123693,3],[124204,1],[124691,0],[125202,2],[125690,1],[126200,2],[126688,0],[127199,2],[127687,1],[128197,0],[128685,2],[129196,1],[129683,3],[130194,0],[130682,1],[131193,2],[131680,0],[132191,3],[132702,2],[133190,3],[133700,1],[134188,0],[134699,1],[135187,3],[135697,1],[136185,0],[136696,2],[137183,1],[137694,3],[138205,2],[138693,0],[139227,3],[140388,2],[144428,3],[145937,1],[146448,3],[147447,2],[148074,3],[148677,0],[149188,3],[149699,0],[150187,1],[150698,0],[151185,3],[151696,0],[152184,1],[152694,2],[153182,3],[153693,1],[154204,3],[154691,2],[155202,0],[155690,3],[156201,2],[156688,3],[157199,0],[157687,3],[158198,0],[158685,1],[159196,2],[159684,1],[160194,3],[160682,1],[161193,2],[161704,0],[162191,2],[162679,0],[163190,2],[163701,3],[164188,2],[164699,3],[165187,2],[165698,3],[166185,2],[166696,0],[167207,1],[167695,3],[168182,0],[168693,1],[169181,2],[169691,3],[170202,2],[170690,3],[171201,0],[171688,2],[172199,3],[172687,1],[173685,2],[174196,1],[174707,0],[175195,2],[175682,0],[176193,3],[176681,1],[177191,3],[177702,1],[178190,2],[178678,0],[179188,3],[179699,2],[180187,3],[180698,1],[181185,0],[181696,2],[182184,1],[182695,3],[183182,1],[183693,3],[184204,2],[184692,0],[185202,2],[185690,0],[186201,1],[186688,3],[187176,2],[187687,1],[188198,0],[188685,3],[189196,1],[189684,2],[190195,3],[190682,2],[191193,3],[191681,1],[192192,3],[192679,0],[193190,2],[193701,0],[194188,1],[194699,3],[195187,0],[195698,2],[196185,1],[197207,2],[197695,3],[198206,2],[198693,0],[199204,2],[199692,0],[200202,2],[200690,0],[201201,2],[201689,3],[202199,0],[202687,1],[203198,2],[203685,1],[204196,2],[204684,1],[205195,0],[205682,3],[206193,1],[206681,3],[207192,0],[207702,2],[208190,0],[208701,3],[209212,0],[209699,1],[211696,3],[212184,0],[212695,1],[213182,3],[213693,2],[214204,1],[214692,3],[215203,0],[215690,1],[216201,3],[216689,0],[217199,3],[217687,0],[218198,2],[218686,0],[219196,2],[219684,0],[220195,3],[220706,2],[221193,3],[221681,2],[222192,1],[222679,0],[223190,3],[223701,2],[224189,3],[224700,1],[225187,2],[225698,3],[226186,1],[226696,2],[227184,1],[227695,3],[228206,1],[228693,2],[229204,0],[229692,1],[230203,3],[230690,0],[231201,1],[231689,2],[232176,0],[232687,2],[233198,3],[233686,1],[234196,0],[234684,2],[235195,0],[235683,2],[236193,3],[236681,2],[237192,3],[237703,0],[238190,1],[238701,2],[239189,0],[239700,2],[240187,3],[240698,0],[241186,2],[241697,1],[242207,3],[242695,2],[243206,0],[243693,2],[244204,3],[244692,0],[245203,1],[245714,2],[246201,1],[246689,3],[247200,2],[247687,3],[248198,1],[248686,2],[249197,3],[249707,1],[250195,3],[250683,1],[251193,3],[251704,2],[252192,0],[252703,2],[253190,0],[253701,3],[254189,2],[254700,1],[255187,3],[255698,1],[256186,0],[256697,3],[257184,0],[257695,1],[258206,3],[258694,1],[259204,0],[259692,2],[260690,0],[261201,2],[261689,1],[262687,2],[263686,0],[264197,1],[264684,2],[265195,3],[265683,0],[266194,3],[266681,2],[267703,1],[268214,2],[268748,1],[269282,2],[269816,0],[270303,2],[270814,1],[271325,3],[271813,1],[272300,3],[272811,2],[273322,0],[273810,1],[274321,3],[274831,1],[275342,2]]},
+  {id:"pretender",title:"Pretender",artist:"Official髭男dism",bpm:92,rep:1,theme:["#2a1260","#123a7a"],gif:"",yt:"",
+   chart:[[10751,1],[11401,3],[12701,0],[13351,1],[14025,2],[14675,3],[15325,2],[15975,3],[16625,0],[17926,3],[18576,1],[19226,2],[19900,0],[20550,2],[21200,1],[21850,0],[23150,1],[23800,3],[24451,0],[25101,1],[25751,0],[26401,2],[27051,0],[27701,1],[28352,3],[29002,1],[29675,0],[30325,2],[30975,1],[31626,3],[32183,1],[32740,3],[33297,1],[33924,0],[35201,1],[35875,3],[36525,2],[37175,0],[37825,2],[39126,3],[40937,0],[42376,3],[43700,1],[44977,3],[45627,1],[46951,2],[47601,1],[48274,3],[48924,1],[49575,3],[50202,2],[50852,1],[51525,3],[52175,1],[52825,0],[53476,3],[54660,1],[57702,0],[58352,3],[60325,2],[61649,1],[62276,3],[62926,1],[63576,2],[65527,1],[68127,0],[68801,2],[69451,3],[70101,1],[70751,0],[71401,1],[72052,3],[72702,2],[73352,1],[74002,0],[74652,1],[75302,2],[75952,3],[76626,1],[77439,2],[78182,0],[78901,3],[79575,2],[80225,3],[80875,2],[81502,1],[82152,0],[82826,1],[83476,2],[84126,0],[84776,1],[85426,0],[86076,3],[86727,0],[87400,3],[88050,1],[88677,0],[89374,1],[90001,0],[90674,1],[91324,0],[91928,3],[92578,1],[93251,0],[93901,1],[94552,2],[95109,0],[95666,2],[96200,3],[96827,1],[97501,3],[98151,1],[98801,2],[99451,1],[100124,3],[100775,2],[101402,0],[102052,3],[102725,1],[103375,0],[104025,1],[104676,3],[105326,0],[105976,3],[106626,1],[107276,0],[107926,1],[108600,3],[109227,2],[109877,1],[110527,2],[111200,1],[111851,0],[112501,1],[113151,3],[113801,1],[114451,0],[115101,3],[115751,2],[116425,1],[117052,0],[117702,2],[118375,3],[119025,1],[119676,0],[120326,1],[120976,2],[121626,3],[122276,0],[122926,2],[123600,1],[124250,0],[124900,3],[125550,0],[126200,1],[126851,2],[127501,3],[128151,0],[128801,3],[129451,0],[130101,3],[130752,1],[131402,2],[132052,1],[132702,0],[133352,1],[134002,2],[134676,0],[135326,1],[135976,0],[136603,3],[137253,2],[137927,0],[138577,3],[139204,0],[139877,3],[140527,2],[141177,0],[141851,2],[142524,1],[143151,3],[143801,1],[144428,0],[145101,1],[145752,2],[146402,3],[147052,1],[148352,3],[149002,1],[149653,0],[150976,1],[151626,2],[152276,0],[153577,3],[154227,0],[154877,1],[155550,2],[156177,3],[156828,1],[157478,2],[158801,1],[159451,3],[160102,0],[161402,1],[162052,2],[162702,0],[163352,2],[164003,3],[164676,0],[165303,2],[165976,3],[166626,1],[167277,2],[167927,0],[168577,2],[169227,3],[169877,2],[170527,0],[171178,2],[171828,3],[172501,2],[173128,1],[173801,0],[174452,2],[175125,1],[175752,0],[176402,3],[177052,0],[177726,2],[178376,0],[179026,1],[179653,2],[180326,3],[180976,0],[181626,3],[182277,2],[182927,3],[183531,1],[184227,0],[184877,3],[185527,2],[186201,1],[186851,3],[187501,1],[188151,2],[188801,3],[189428,2],[190102,0],[190752,2],[191402,0],[192075,1],[192726,0],[193353,3],[194026,2],[194676,0],[195326,2],[195976,3],[196627,1],[197277,2],[197927,3],[198577,2],[199227,1],[199901,3],[200551,0],[201201,1],[201851,2],[202501,1],[203151,3],[203802,0],[204452,1],[205102,0],[205752,2],[206402,1],[207052,2],[207702,0],[208353,2],[209026,1],[209676,2],[210326,0],[210977,2],[211627,3],[212277,2],[212927,0],[213577,2],[214227,1],[214877,3],[215528,2],[216178,3],[216828,0],[217478,2],[218151,3],[218802,0],[219452,1],[220102,0],[220752,1],[221402,0],[222052,1],[222703,0],[223376,3],[224026,2],[224676,3],[225326,2],[225977,1],[226627,3],[227277,2],[227927,1],[228577,0],[229227,1],[229878,2],[230551,3],[231201,0],[231851,3],[232501,2],[233152,3],[233802,2],[234452,1],[235102,0],[235752,3],[236426,2],[237076,3],[237726,1],[238376,0],[239026,1],[239676,3],[240327,2],[240977,1],[241627,3],[242277,1],[242927,3],[243577,1],[244251,0],[244901,2],[245551,0],[246201,3],[246851,1],[247501,2],[248152,0],[248802,1],[249452,3],[250102,0],[250752,1],[251402,3],[252076,1],[252703,3],[253353,1],[254026,3],[254676,2],[255327,1],[255977,0],[256627,1],[257277,0],[257927,2],[258577,3],[259251,1],[259901,0],[260551,1],[261201,3],[261851,2],[262502,1],[263152,0],[263802,3],[264452,1],[265102,3],[265752,1],[266403,3],[267053,2],[267726,0],[268376,1],[269026,2],[269677,0],[270327,1],[270977,3],[271627,0],[272277,2],[272927,1],[273578,0],[274228,3],[274878,0],[275551,2],[276201,3],[276852,1],[277502,2],[278152,3],[278802,0],[279452,1],[280102,2],[280752,1],[281403,3],[282053,0],[282703,1],[283376,0],[284026,1],[284677,0],[285327,2],[285977,1],[286627,3],[287277,2],[287927,0],[288578,3],[289228,1],[289878,3],[290528,1],[291201,0],[291852,2],[292479,0],[293152,3],[293802,1],[294475,3],[295126,2]]},
+  {id:"subtitle",title:"Subtitle",artist:"Official髭男dism",bpm:129,rep:1,theme:["#0e2250","#7a3a12"],gif:"",yt:"",
+   chart:[[4644,3],[5573,2],[6502,0],[6989,2],[7430,1],[8336,3],[8800,0],[9729,3],[11099,2],[11587,0],[12051,1],[12934,3],[14327,0],[15302,3],[15743,2],[16208,1],[16672,3],[21269,0],[21711,3],[23081,1],[27725,2],[28653,3],[29605,0],[30093,2],[31440,1],[31881,3],[32345,0],[35155,1],[36479,0],[36966,1],[37431,2],[38383,3],[38824,0],[40635,1],[41076,3],[41540,1],[42051,2],[42516,1],[42934,0],[43398,3],[43886,0],[44327,3],[44791,2],[45256,0],[45743,3],[46208,1],[46649,0],[47090,2],[47554,3],[48019,1],[48460,0],[48924,2],[49389,3],[49853,1],[50318,2],[50782,3],[51270,1],[51734,0],[52222,3],[52663,0],[53127,3],[53568,1],[54497,2],[54962,0],[55426,2],[55867,3],[56332,1],[56796,2],[57284,3],[57748,2],[58189,3],[58630,0],[59072,1],[59536,0],[60024,1],[60511,3],[60952,1],[61417,2],[61881,1],[62346,0],[62810,2],[63274,0],[63716,1],[64203,3],[64644,2],[65109,0],[66014,1],[66479,2],[66920,3],[67408,0],[67849,1],[68290,3],[68731,2],[69172,0],[69613,3],[70055,2],[70496,3],[70937,1],[71401,2],[71866,0],[72330,2],[72795,1],[73259,2],[73723,1],[74257,3],[74791,0],[75279,1],[75720,2],[76185,3],[76649,0],[77137,2],[77578,1],[78019,3],[78483,1],[78971,3],[79412,1],[79877,3],[80341,0],[80805,3],[81270,2],[81711,1],[82175,0],[82640,2],[83104,0],[83569,2],[84033,1],[84497,2],[84962,3],[85403,1],[85867,0],[86355,3],[86819,1],[87284,0],[87748,1],[88213,3],[88654,2],[89118,3],[89559,2],[90047,3],[90488,0],[90953,3],[91417,0],[91881,2],[92346,1],[92787,0],[93251,3],[93762,2],[94273,1],[95155,0],[95597,2],[96038,3],[96479,1],[96943,2],[97408,3],[97872,1],[98337,0],[98801,3],[99265,2],[99730,1],[100194,0],[100635,1],[101100,3],[101564,2],[102028,0],[102493,1],[102957,2],[103422,0],[103863,2],[104327,1],[104792,2],[105256,0],[106185,3],[106649,0],[107114,2],[107578,1],[108019,0],[108507,3],[108948,0],[109412,3],[109877,0],[110318,3],[110782,2],[111247,0],[111711,2],[112176,1],[112640,2],[113569,0],[114033,2],[114498,1],[116332,0],[116796,1],[117261,0],[118166,2],[118631,0],[119095,2],[119536,1],[120024,0],[120488,1],[120953,0],[121882,2],[122346,1],[122810,3],[123716,1],[124180,3],[124645,2],[125109,0],[125574,2],[126479,0],[126943,3],[127408,1],[127872,2],[128337,3],[128801,2],[129265,3],[129707,0],[130171,1],[131100,3],[131564,0],[132029,2],[132493,0],[132957,3],[133422,1],[133863,3],[134327,1],[134792,3],[135256,0],[135674,1],[136092,3],[136510,1],[136951,3],[137416,1],[137903,2],[138344,0],[138786,1],[139250,2],[139714,1],[140156,3],[140620,0],[141108,2],[141572,3],[142013,2],[142478,0],[142942,3],[143406,0],[143871,3],[144382,1],[144939,2],[145427,1],[145891,3],[146309,0],[146797,2],[147261,0],[147725,3],[148190,1],[148631,0],[149095,3],[149560,2],[150024,1],[150489,2],[150953,1],[151417,0],[151859,2],[152323,0],[152787,2],[153252,3],[153716,2],[154157,0],[154645,2],[155109,3],[155574,0],[156015,1],[156479,3],[156944,1],[157408,0],[157872,2],[158337,1],[158778,0],[159266,2],[159707,1],[160171,3],[160636,2],[161100,1],[161564,3],[162029,1],[162493,0],[162958,3],[163422,0],[163886,3],[164351,2],[164792,1],[165256,2],[165744,0],[166185,3],[166650,0],[167114,3],[167578,1],[168043,0],[168507,3],[168972,2],[169436,1],[169900,0],[170365,2],[170806,1],[171270,0],[171735,3],[172176,0],[172640,1],[173128,3],[173569,1],[174034,2],[174498,3],[174986,1],[175427,0],[175868,1],[176332,0],[176797,2],[177261,1],[177726,2],[178190,1],[178654,3],[179096,1],[179560,0],[180024,3],[180489,2],[180953,0],[181418,3],[181859,2],[182346,3],[182811,0],[183252,3],[183716,0],[184181,1],[184645,3],[185109,0],[185574,3],[186038,2],[186503,3],[186944,1],[187408,0],[187873,2],[188337,0],[188801,1],[189243,0],[189707,1],[190171,3],[190636,2],[191100,0],[191565,1],[192029,2],[192517,0],[192958,2],[193422,0],[193863,2],[194328,3],[194792,0],[195257,3],[195721,1],[196185,0],[196650,3],[197137,0],[197579,2],[198020,0],[198484,3],[198972,1],[199413,0],[199901,2],[200342,3],[200829,2],[201271,0],[201735,3],[202176,1],[202664,3],[203105,1],[203569,0],[204034,3],[204475,1],[204916,3],[205427,0],[205891,1],[206356,3],[206797,1],[207261,0],[207726,2],[208190,1],[208655,2],[209096,0],[209560,1],[210048,0],[210489,1],[210953,2],[211418,0],[211882,1],[212346,0],[212788,1],[213252,2],[213716,1],[214181,3],[214645,2],[215110,0],[215574,3],[216015,0],[216503,2],[216944,3],[217408,0],[217873,2],[218337,3],[218802,1],[219266,3],[219707,2],[220172,0],[220613,2],[221031,3],[221449,0],[222795,3],[223237,0],[223724,2],[224165,1],[225117,3],[226186,2],[226650,0],[227579,2],[228043,1],[228972,2],[229413,3],[229878,0],[231549,3],[231991,1],[232478,3],[232943,2],[233430,3],[234359,1],[235265,0],[235706,2],[236170,3],[236635,2],[237099,0],[237563,3],[238028,0],[238492,1],[238957,2],[239421,0],[239885,1],[240350,3],[240791,1],[241255,0],[241720,2],[242184,3],[242649,2],[243136,3],[243624,2],[244158,1],[244645,0],[245110,1],[245574,3],[246062,2],[246503,0],[246967,1],[247409,3],[247873,0],[248337,2],[248802,3],[249266,1],[249731,0],[250195,1],[250636,0],[251101,2],[251565,3],[252029,1],[252494,0],[252935,1],[253864,3],[254305,1],[254793,2],[255257,1],[255721,3],[256186,0],[256650,1],[257115,0],[257556,2],[258020,3],[258485,0],[258949,1],[259413,3],[259878,2],[260342,0],[260807,1],[261271,2],[261735,1],[262200,0],[262641,1],[263105,3],[263570,2],[264034,0],[264940,1],[265404,3],[265868,0],[266333,1],[266797,0],[267285,3],[267726,1],[268190,3],[268632,1],[269119,0],[269584,1],[270025,2],[270489,3],[270954,1],[271418,0],[271882,3],[272324,2],[272788,1],[273252,0],[273717,1],[274181,3],[274646,2],[275110,0],[275574,3],[276016,1],[276503,2],[276968,1],[277409,2],[277873,3],[278338,0],[278802,1],[279290,0],[279731,2],[280195,3],[280660,0],[281101,3],[281565,1],[282030,2],[282471,1],[282958,0],[283400,1],[283864,0],[284328,1],[284793,2],[285257,3],[285722,2],[286186,0],[286650,2],[287092,3],[287556,2],[288020,0],[288485,1],[288949,3],[289437,2],[289878,1],[290342,3],[290807,1],[291248,2],[291712,0],[292177,1],[292641,3],[293105,1]]}
+];
+
+/* 음원 규칙: audio 폴더에 곡 id와 같은 이름으로 넣으면 자동 재생됩니다.
+ *   예) audio/miku-disappearance.mp3, audio/pretender.mp3, audio/subtitle.mp3
+ *   (HTML 파일과 같은 폴더에 audio 폴더를 만드세요. 다른 이름이면 SONGS의 audio 값을 직접 수정)
+ *   yt에 영상 ID를 넣어두면 음원 파일이 없을 때 유튜브로 대체 재생합니다. */
+SONGS.forEach(s=>{ s.audio=s.audio||"audio/"+s.id+".mp3"; s.userAudio=""; });
+const audio={el:null};
+
+/* =====================================================================
+ * 3. 저장소 계층  ★ DB 연결 지점 ★
+ *    게임 코드는 Storage.* 만 호출합니다. (모두 async → 서버 호출로 교체 쉬움)
+ *    나중에 DB 연결 시 LocalStore 대신 아래 ApiStore를 쓰면 됩니다.
+ *
+ *    예상 테이블 (records)
+ *      id PK, user_id, song_id, difficulty, score, max_combo, accuracy,
+ *      rank, perfect, great, bad, miss, speed, offset_ms, failed, played_at
+ *    예상 API
+ *      POST /api/records                    ← saveRecord(record)
+ *      GET  /api/records/best?song=&diff=   ← getBest(songId, diff)
+ *      GET  /api/records?song=&diff=&limit= ← getRecent(songId, diff, n)
+ *      GET/PUT /api/settings                ← getSettings / saveSettings
+ * ===================================================================== */
+const LocalStore = {
+  _k:"pitatto.v1",
+  _load(){ try{ return JSON.parse(localStorage.getItem(this._k)) || {records:[],settings:{}}; }catch(e){ return {records:[],settings:{}}; } },
+  _save(d){ try{ localStorage.setItem(this._k, JSON.stringify(d)); }catch(e){} },
+  async saveRecord(rec){
+    const d=this._load(); d.records.push(rec);
+    if(d.records.length>500) d.records=d.records.slice(-500);
+    this._save(d); return rec;
+  },
+  async getBest(songId,diff){
+    const list=this._load().records.filter(r=>r.songId===songId&&r.difficulty===diff&&!r.failed);
+    return list.sort((a,b)=>b.score-a.score)[0]||null;
+  },
+  async getRecent(songId,diff,n=5){
+    return this._load().records.filter(r=>r.songId===songId&&r.difficulty===diff).slice(-n).reverse();
+  },
+  async getSettings(){ return this._load().settings; },
+  async saveSettings(s){ const d=this._load(); d.settings={...d.settings,...s}; this._save(d); }
+};
+
+const ApiStore = {                       // 서버가 준비되면 Storage = ApiStore 로 교체
+  base:"/api", userId:null,
+  async _j(url,opt){ const r=await fetch(this.base+url,{headers:{"Content-Type":"application/json"},...opt}); if(!r.ok) throw new Error(r.status); return r.json(); },
+  saveRecord(rec){ return this._j("/records",{method:"POST",body:JSON.stringify(rec)}); },
+  getBest(s,d){ return this._j(`/records/best?song=${s}&diff=${d}`); },
+  getRecent(s,d,n=5){ return this._j(`/records?song=${s}&diff=${d}&limit=${n}`); },
+  getSettings(){ return this._j("/settings"); },
+  saveSettings(v){ return this._j("/settings",{method:"PUT",body:JSON.stringify(v)}); }
+};
+
+/* ---------- Supabase 저장소 ----------
+ * 1) supabase.sql 을 Supabase SQL Editor에서 실행
+ * 2) Authentication > Providers > Anonymous Sign-Ins 켜기
+ * 3) 아래 두 값을 프로젝트 Settings > API 의 값으로 교체 (anon key는 공개용 키)
+ * 값이 비어 있거나 연결 실패하면 자동으로 LocalStore(브라우저 저장)로 동작합니다. */
+const SUPABASE_URL      = "";   // 예: "https://xxxx.supabase.co"
+const SUPABASE_ANON_KEY = "";   // 예: "eyJhbGciOi..."
+
+const SupabaseStore = {
+  sb:null,
+  async init(){
+    if(!SUPABASE_URL||!SUPABASE_ANON_KEY||!window.supabase) return false;
+    this.sb=window.supabase.createClient(SUPABASE_URL,SUPABASE_ANON_KEY);
+    let {data:{session}}=await this.sb.auth.getSession();
+    if(!session){ const {error}=await this.sb.auth.signInAnonymously(); if(error) throw error; }
+    return true;
+  },
+  async _uid(){ const {data:{user}}=await this.sb.auth.getUser(); return user.id; },
+  _fromBest(r){ return r&&{songId:r.song_id,difficulty:r.difficulty,score:r.score,maxCombo:r.max_combo,
+    accuracy:r.accuracy,rank:r.rank,achievedAt:r.achieved_at}; },
+  async getBest(songId,diff){
+    const {data,error}=await this.sb.from("best_records").select("*")
+      .eq("song_id",songId).eq("difficulty",diff).maybeSingle();
+    if(error) throw error; return this._fromBest(data);
+  },
+  async saveRecord(rec){
+    const uid=await this._uid();
+    const {error:e1}=await this.sb.from("records").insert({
+      user_id:uid, song_id:rec.songId, difficulty:rec.difficulty, score:rec.score, max_combo:rec.maxCombo,
+      accuracy:rec.accuracy, rank:rec.rank, perfect:rec.perfect, great:rec.great, bad:rec.bad, miss:rec.miss,
+      speed:rec.speed, offset_ms:rec.offsetMs, failed:rec.failed, played_at:rec.playedAt });
+    if(e1) throw e1;
+    if(rec.failed) return rec;                       // 실패한 판은 최고기록 제외
+    const prev=await this.getBest(rec.songId,rec.difficulty);
+    if(!prev||rec.score>prev.score){                  // 갱신될 때만 최고기록 upsert
+      const {error:e2}=await this.sb.from("best_records").upsert({
+        user_id:uid, song_id:rec.songId, difficulty:rec.difficulty, score:rec.score, max_combo:rec.maxCombo,
+        accuracy:rec.accuracy, rank:rec.rank, achieved_at:rec.playedAt },
+        {onConflict:"user_id,song_id,difficulty"});
+      if(e2) throw e2;
+    }
+    return rec;
+  },
+  async getRecent(songId,diff,n=5){
+    const {data,error}=await this.sb.from("records").select("rank,score,played_at")
+      .eq("song_id",songId).eq("difficulty",diff).order("played_at",{ascending:false}).limit(n);
+    if(error) throw error; return data;
+  },
+  getSettings(){ return LocalStore.getSettings(); },       // 설정은 기기별 저장
+  saveSettings(v){ return LocalStore.saveSettings(v); }
+};
+let Storage = LocalStore;
+
+/* =====================================================================
+ * 4. 상태
+ * ===================================================================== */
+const $ = id => document.getElementById(id);
+const canvas=$("cv"), ctx=canvas.getContext("2d");
+const ui={scene:"lobby",selectedSong:0,difficulty:"NORMAL",speed:CONFIG.speed.default,offset:0};
+const sound={on:true,audioCtx:null};
+const yt={player:null,scriptRequested:false,pendingPlay:null};
+const game={song:null,diff:DIFFICULTIES.NORMAL,judge:BASE_JUDGE,missWindow:BASE_MISS_WINDOW,mode:"clock",
+  playing:false,paused:false,failed:false,notes:[],endTime:0,startedAt:0,pausedAt:0,nextBeat:0,raf:0,
+  score:0,combo:0,maxCombo:0,hp:HP_MAX,counts:{P:0,G:0,B:0,M:0},laneFlash:[0,0,0,0],
+  message:{until:0,text:"",color:"#fff"}};
+
+/* =====================================================================
+ * 5. 로비
+ * ===================================================================== */
+function showScene(name){
+  ["lobby","game","result"].forEach(id=>$(id).classList.toggle("on",id===name));
+  ui.scene=name;
+}
+function setNote(t){ $("note").textContent=t||""; }
+
+function renderSongList(){
+  const list=$("songs"); list.innerHTML="";
+  SONGS.forEach((s,i)=>{
+    const b=document.createElement("button");
+    b.className="song"+(i===ui.selectedSong?" sel":"");
+    b.innerHTML=`<div class="cover" style="background:linear-gradient(135deg,${s.theme[0]},${s.theme[1]})">♪</div>
+      <div><b>${s.title}</b><span>${s.artist} · BPM ${s.bpm}</span></div>`;
+    b.onclick=()=>{ ui.selectedSong=i; renderLobby(); };
+    list.appendChild(b);
+  });
+}
+function renderDiffs(){
+  const box=$("diffs"); box.innerHTML="";
+  Object.keys(DIFFICULTIES).forEach(k=>{
+    const b=document.createElement("button");
+    b.className="diff"+(k===ui.difficulty?" sel":""); b.dataset.d=k; b.textContent=k;
+    b.onclick=()=>{ ui.difficulty=k; Storage.saveSettings({difficulty:k}); renderLobby(); };
+    box.appendChild(b);
+  });
+}
+async function renderBest(){
+  const s=SONGS[ui.selectedSong];
+  let best=null; try{ best=await Storage.getBest(s.id,ui.difficulty); }catch(e){}
+  $("best").innerHTML = best
+    ? `<span>🏆 최고점 <b>${best.score.toLocaleString()}</b></span><span>랭크 <b>${best.rank}</b></span><span>콤보 <b>${best.maxCombo}</b></span>`
+    : `<span style="color:var(--muted)">아직 기록이 없습니다 (${ui.difficulty})</span>`;
+}
+function renderLobby(){
+  const s=SONGS[ui.selectedSong];
+  $("d-title").textContent=s.title;
+  $("d-meta").textContent=`${s.artist} · BPM ${s.bpm} · ${s.userAudio?"내 음원 사용":"🎵 "+s.audio}`;
+  renderSongList(); renderDiffs(); renderBest();
+}
+
+function setSpeed(v){
+  ui.speed=v;
+  ["speed","pause-speed"].forEach(p=>{ $(p+"-slider").value=v; $(p+"-label").textContent=v; });
+}
+function setOffset(v){
+  v=Math.max(CONFIG.offset.min,Math.min(CONFIG.offset.max,v));
+  ui.offset=v;
+  ["offset","pause-offset"].forEach(p=>{ $(p+"-slider").value=v; $(p+"-label").textContent=(v>0?"+":"")+v; });
+}
+function parseYoutubeId(url){
+  const m=(url||"").trim().match(/(?:v=|youtu\.be\/|embed\/|shorts\/)([\w-]{11})/);
+  return m?m[1]:"";
+}
+
+/* =====================================================================
+ * 6. 채보 생성 (난이도 반영)
+ * ===================================================================== */
+function buildNotes(song,diff){
+  const base=song.chart;
+  const span=base[base.length-1][0]-base[0][0]+1500;
+  const rounds=(diff.rounds||song.rep||1)+diff.extra;
+  const notes=[];
+  let seq=0;                                   // 연타 레인 순환용 카운터
+  const add=(t,l)=>notes.push({t:Math.round(t),l:((l%4)+4)%4,done:false});
+
+  for(let r=0;r<rounds;r++){
+    base.forEach(([time,lane],i)=>{
+      const l=r%2?3-lane:lane, t=time+r*span, next=base[i+1];
+      const gap=next?next[0]-time:0;
+      add(t,l);
+      if(diff.fill&&gap>=320) add(t+gap/2,l+2+(i%2));
+
+      /* 연타(스트림): 간격을 split등분 → 레인을 계단식으로 이동 */
+      if(diff.split&&gap>=300){
+        const steps=Math.min(diff.split,Math.floor(gap/diff.minStep));
+        for(let k=1;k<steps;k++){
+          const dir=(r+i)%2?1:-1;
+          add(t+gap*k/steps,l+dir*(k+(seq++%2)));
+        }
+      }
+      /* 동시치기 / 트리플 */
+      if(diff.chord&&(i%diff.chord===0)&&(r>0||diff.chord===1)) add(t,l+1+(i%2));
+      if(diff.triple&&i%diff.triple===0&&r>0){ add(t,l+2); add(t,l+3); }
+    });
+  }
+
+  /* 정리: 같은 레인 90ms 이내 겹침 제거(칠 수 없는 노트 방지) + 4키 동시는 3키로 제한 */
+  notes.sort((a,b)=>a.t-b.t||a.l-b.l);
+  const out=[], last=[-1e9,-1e9,-1e9,-1e9], cnt={};
+  for(const n of notes){
+    if(n.t-last[n.l]<90) continue;
+    cnt[n.t]=(cnt[n.t]||0);
+    if(cnt[n.t]>=3) continue;
+    cnt[n.t]++; last[n.l]=n.t; out.push(n);
+  }
+  return out;
+}
+
+/* =====================================================================
+ * 7. 유튜브 (오류 대응)
+ *   - URL 형식 검증 / API 로드 실패 / 영상 오류코드 / 재생 시작 타임아웃
+ *   - 어떤 경우든 "내부 시계 모드"로 안전하게 폴백 + 사유 안내
+ * ===================================================================== */
+const YT_ERRORS={2:"잘못된 영상 주소입니다.",5:"브라우저에서 재생할 수 없는 영상입니다.",
+  100:"삭제되었거나 비공개 영상입니다.",101:"퍼가기가 막힌 영상입니다.",150:"퍼가기가 막힌 영상입니다."};
+
+function loadYoutube(videoId,callback){
+  let done=false;
+  const finish=(ok,reason)=>{ if(done) return; done=true; clearTimeout(timer); callback(ok,reason); };
+  const timer=setTimeout(()=>finish(false,"유튜브 응답 시간 초과(네트워크/차단 확인)."),CONFIG.ytTimeoutMs);
+
+  function createPlayer(){
+    try{
+      if(yt.player){ try{yt.player.destroy();}catch(e){} yt.player=null; }
+      $("bga").innerHTML='<div id="yt"></div>';
+      yt.player=new YT.Player("yt",{
+        videoId,
+        playerVars:{controls:0,disablekb:1,playsinline:1,rel:0,modestbranding:1,origin:location.origin.startsWith("http")?location.origin:undefined},
+        events:{
+          onReady:()=>{ try{yt.player.mute();}catch(e){} finish(true); },
+          onStateChange:onYtState,
+          onError:e=>finish(false,YT_ERRORS[e.data]||"유튜브 오류("+e.data+")")
+        }
+      });
+    }catch(e){ finish(false,"유튜브 플레이어 생성 실패."); }
+  }
+  if(window.YT&&YT.Player) return createPlayer();
+  window.onYouTubeIframeAPIReady=createPlayer;
+  if(!yt.scriptRequested){
+    yt.scriptRequested=true;
+    const s=document.createElement("script");
+    s.src="https://www.youtube.com/iframe_api";
+    s.onerror=()=>{ yt.scriptRequested=false; finish(false,"유튜브 API를 불러오지 못했습니다(오프라인/광고차단?)."); };
+    document.head.appendChild(s);
+  }
+}
+function onYtState(e){
+  if(e.data===1 && yt.pendingPlay){ const f=yt.pendingPlay; yt.pendingPlay=null; f(true); }   // PLAYING
+  if(e.data===0 && game.mode==="yt" && game.playing) finishGame();                              // ENDED
+}
+function stopAudio(){ try{ if(audio.el){ audio.el.onended=null; audio.el.pause(); audio.el=null; } }catch(e){} }
+function loadAudio(src,cb){
+  stopAudio();
+  if(!src) return cb(false);
+  const a=new Audio(); a.preload="auto"; let done=false;
+  const fin=ok=>{ if(done) return; done=true; clearTimeout(t); a.oncanplaythrough=a.onerror=null; if(ok) audio.el=a; cb(ok); };
+  const t=setTimeout(()=>fin(a.readyState>=2),6000);
+  a.oncanplaythrough=()=>fin(true);
+  a.onerror=()=>fin(false);
+  a.onended=()=>{ if(game.mode==="audio"&&game.playing) finishGame(); };
+  a.src=src; a.load();
+}
+function stopYoutube(){ stopAudio(); yt.pendingPlay=null; try{ yt.player&&yt.player.stopVideo&&yt.player.stopVideo(); }catch(e){} }
+
+/* =====================================================================
+ * 8. 소리
+ * ===================================================================== */
+function setSound(on){
+  sound.on=on;
+  document.querySelectorAll(".snd").forEach(b=>b.textContent=on?"🔊 소리 ON":"🔇 소리 OFF");
+  if(audio.el) audio.el.muted=!on;
+  try{ if(yt.player&&yt.player.mute&&(game.playing||game.paused)) on?yt.player.unMute():yt.player.mute(); }catch(e){}
+}
+function beep(f,s,v){
+  if(!sound.on||!sound.audioCtx) return;
+  const o=sound.audioCtx.createOscillator(), g=sound.audioCtx.createGain();
+  o.frequency.value=f; g.gain.value=v; o.connect(g); g.connect(sound.audioCtx.destination);
+  o.start(); o.stop(sound.audioCtx.currentTime+s);
+}
+function playMetronome(now){
+  if(game.mode!=="clock"||!sound.audioCtx) return;
+  const beat=(60000/game.song.bpm)*(game.song.bpm>150?2:1);
+  while(game.nextBeat<=now){ if(game.nextBeat>=0) beep(880,.04,.04); game.nextBeat+=beat; }
+}
+
+/* =====================================================================
+ * 9. 배경 / 일시정지
+ * ===================================================================== */
+function applyBackground(hasVideo){
+  const bg=$("bga"), s=game.song;
+  bg.className=""; bg.style.backgroundImage="";
+  if(!hasVideo){
+    bg.style.backgroundImage=`linear-gradient(120deg,${s.theme[0]},#0a0a1c,${s.theme[1]})`;
+    const f=bg.querySelector("iframe"); if(f) f.style.display="none";
+  }
+  if(s.gif){ bg.style.backgroundImage=`url(${s.gif})`; bg.className="gif"; }
+}
+function togglePause(){
+  if(game.paused){
+    game.paused=false; $("pause").classList.remove("on"); game.playing=true;
+    if(game.mode==="audio"){ audio.el.play(); }
+    else if(game.mode==="yt"){ try{yt.player.playVideo();}catch(e){} }
+    else game.startedAt=performance.now()-game.pausedAt;
+    gameLoop();
+  }else if(game.playing){
+    game.pausedAt=rawTime(); game.playing=false; game.paused=true;
+    cancelAnimationFrame(game.raf);
+    if(game.mode==="audio"&&audio.el) audio.el.pause();
+    if(game.mode==="yt"){ try{yt.player.pauseVideo();}catch(e){} }
+    setSpeed(ui.speed); setOffset(ui.offset);
+    $("pause").classList.add("on");
+  }
+}
+function quitToLobby(){
+  game.paused=false; game.playing=false; cancelAnimationFrame(game.raf);
+  stopYoutube(); $("pause").classList.remove("on");
+  Storage.saveSettings({speed:ui.speed,offset:ui.offset});
+  showScene("lobby"); renderLobby(); setNote("");
+}
+
+/* =====================================================================
+ * 10. 진행
+ * ===================================================================== */
+function rawTime(){
+  if(game.mode==="audio"&&audio.el) return audio.el.currentTime*1000;
+  if(game.mode==="yt"&&yt.player&&yt.player.getCurrentTime) return yt.player.getCurrentTime()*1000;
+  return performance.now()-game.startedAt;
+}
+/* 싱크: 오디오 시간에 오프셋을 더해 "노트 기준 시간"을 만든다.
+   오프셋 +  → 노트가 소리보다 늦게 내려옴 (소리가 먼저 들릴 때 올리기)
+   오프셋 −  → 노트가 소리보다 빨리 내려옴 */
+function currentTime(){ return rawTime()-ui.offset; }
+
+function resetGame(song){
+  const diff=DIFFICULTIES[ui.difficulty];
+  game.song=song; game.diff=diff;
+  game.judge=BASE_JUDGE.map(j=>({...j,within:Math.round(j.within*diff.window)}));
+  game.missWindow=Math.round(BASE_MISS_WINDOW*diff.window);
+  game.notes=buildNotes(song,diff);
+  game.endTime=game.notes[game.notes.length-1].t+CONFIG.endPaddingMs;
+  game.score=0;game.combo=0;game.maxCombo=0;game.hp=HP_MAX;game.failed=false;
+  game.counts={P:0,G:0,B:0,M:0};
+}
+
+function startGame(){
+  const song=SONGS[ui.selectedSong];
+  try{ sound.audioCtx=sound.audioCtx||new(window.AudioContext||window.webkitAudioContext)(); sound.audioCtx.resume&&sound.audioCtx.resume(); }catch(e){}
+  resetGame(song);
+  $("start").disabled=true; setNote("음원 불러오는 중…");
+
+  const enter=mode=>{
+    $("start").disabled=false; game.mode=mode;
+    applyBackground(mode==="yt"); setSound(sound.on);
+    showScene("game"); runCountdown(beginPlaying);
+  };
+  /* 1순위 음원 파일 → 2순위 유튜브(곡에 yt ID가 있을 때) → 3순위 메트로놈 */
+  const fallback=why=>{
+    if(song.yt){
+      loadYoutube(song.yt,(ok,reason)=>{
+        if(ok){ setNote("⚠ "+why+" 유튜브로 대체합니다."); enter("yt"); }
+        else{ setNote("⚠ "+why+" "+(reason||"")+" 메트로놈 모드로 진행합니다."); enter("clock"); }
+      });
+    }else{ setNote("⚠ "+why+" 메트로놈 모드로 진행합니다."); enter("clock"); }
+  };
+  const src=song.userAudio||song.audio;
+  loadAudio(src,ok=>{ if(ok){ setNote(""); enter("audio"); } else fallback("음원 파일을 찾지 못했습니다("+(song.userAudio?"선택한 파일":src)+")."); });
+}
+
+function runCountdown(onDone){
+  const steps=["3","2","1","GO"]; let i=0; game.playing=false;
+  const next=()=>{
+    showMessage(steps[i],"#fff",CONFIG.countdownMs+200); render(-9999); i++;
+    setTimeout(i<steps.length?next:onDone,CONFIG.countdownMs);
+  };
+  next();
+}
+
+/* 유튜브는 실제로 PLAYING 상태가 된 뒤에 루프 시작 → 영상/노트 어긋남 방지 */
+function beginPlaying(){
+  const run=()=>{
+    game.playing=true; game.nextBeat=0; game.startedAt=performance.now();
+    if(game.mode==="yt"&&sound.on) setTimeout(()=>{ try{yt.player.unMute();}catch(e){} },300);
+    gameLoop();
+  };
+  if(game.mode==="audio"){
+    const a=audio.el; a.currentTime=0; a.muted=!sound.on;
+    return a.play().then(run).catch(()=>{ game.mode="clock"; setNote("⚠ 브라우저가 재생을 막아 메트로놈 모드로 전환했습니다."); run(); });
+  }
+  if(game.mode!=="yt") return run();
+  let started=false;
+  const t=setTimeout(()=>{ if(started) return; started=true; yt.pendingPlay=null;
+    game.mode="clock"; setNote("⚠ 영상 재생이 시작되지 않아 내부 시계 모드로 전환했습니다."); run(); },CONFIG.ytTimeoutMs);
+  yt.pendingPlay=()=>{ if(started) return; started=true; clearTimeout(t); run(); };
+  try{ yt.player.seekTo(0,true); yt.player.playVideo(); }catch(e){ yt.pendingPlay(); }
+}
+
+function gameLoop(){
+  if(!game.playing) return;
+  const now=currentTime();
+  playMetronome(now); expireMissedNotes(now); render(now);
+  if(game.hp<=0){ game.failed=true; return finishGame(); }
+  if(now>game.endTime) return finishGame();
+  game.raf=requestAnimationFrame(gameLoop);
+}
+
+function calcRank(){
+  const c=game.counts, total=game.notes.length||1;
+  const acc=(c.P+c.G*.7+c.B*.3)/total;
+  const rank=acc>.95?"S":acc>.85?"A":acc>.7?"B":acc>.5?"C":"D";
+  return {acc,rank};
+}
+
+async function finishGame(){
+  if(!game.playing) return;
+  game.playing=false; cancelAnimationFrame(game.raf); stopYoutube();
+  const c=game.counts, {acc,rank}=calcRank();
+  const finalScore=Math.round(game.score*game.diff.mult);
+
+  const rec={ songId:game.song.id, difficulty:ui.difficulty, score:finalScore, maxCombo:game.maxCombo,
+    accuracy:+(acc*100).toFixed(2), rank:game.failed?"FAIL":rank, perfect:c.P, great:c.G, bad:c.B, miss:c.M,
+    speed:ui.speed, offsetMs:ui.offset, failed:game.failed, playedAt:new Date().toISOString() };
+
+  let prevBest=null; try{ prevBest=await Storage.getBest(rec.songId,rec.difficulty); }catch(e){}
+  let saved=true;
+  try{ await Storage.saveRecord(rec); }
+  catch(e){ saved=false; console.warn("기록 저장 실패",e); }
+  await Storage.saveSettings({speed:ui.speed,offset:ui.offset,difficulty:ui.difficulty});
+
+  const r=$("rank"); r.textContent=rec.rank; r.classList.toggle("fail",game.failed);
+  $("result-title").textContent=`${game.song.title} · ${ui.difficulty} · ${ui.speed}배속`;
+  const isNew=!game.failed&&(!prevBest||finalScore>prevBest.score);
+  $("newrec").textContent=!saved?"⚠ 기록 저장 실패 (연결 확인)":isNew?"🏆 NEW RECORD!":"";
+  $("newrec").classList.toggle("pop",isNew&&saved);
+  $("result-table").innerHTML=
+    `<tr><td>점수</td><td>${finalScore.toLocaleString()}</td></tr>`+
+    `<tr><td>정확도</td><td>${rec.accuracy}%</td></tr>`+
+    `<tr><td>최대 콤보</td><td>${game.maxCombo}</td></tr>`+
+    `<tr><td>PERFECT</td><td>${c.P}</td></tr><tr><td>GREAT</td><td>${c.G}</td></tr>`+
+    `<tr><td>BAD</td><td>${c.B}</td></tr><tr><td>MISS</td><td>${c.M}</td></tr>`;
+  let recent=[]; try{ recent=await Storage.getRecent(rec.songId,rec.difficulty,5); }catch(e){}
+  $("hist").innerHTML="최근 기록: "+recent.map(x=>`${x.rank}(${x.score.toLocaleString()})`).join(" · ");
+  showScene("result");
+}
+
+/* =====================================================================
+ * 11. 판정
+ * ===================================================================== */
+function showMessage(text,color,ms){ game.message={text,color,until:performance.now()+(ms||500)}; }
+function applyHp(d){ game.hp=Math.min(HP_MAX,game.hp+d); }
+
+function judgeNote(diffMs){
+  const abs=Math.abs(diffMs);
+  const j=game.judge.find(x=>abs<=x.within)||game.judge[game.judge.length-1];
+  game.counts[j.key]++; game.combo++; game.maxCombo=Math.max(game.maxCombo,game.combo);
+  game.score+=j.points+Math.min(game.combo,100)*5;
+  if(j.key==="P") applyHp(game.diff.hp.perfect);
+  if(j.key==="B") applyHp(game.diff.hp.bad);
+  showMessage(j.name,j.color);
+}
+function pressLane(lane){
+  if(!game.playing) return;
+  game.laneFlash[lane]=1;
+  const now=currentTime(); let best=null;
+  for(const n of game.notes){
+    if(n.done||n.l!==lane) continue;
+    const d=Math.abs(n.t-now);
+    if(d<=game.missWindow&&(!best||d<Math.abs(best.t-now))) best=n;
+  }
+  if(best){ best.done=true; judgeNote(best.t-now); beep(1200,.03,.05); }
+}
+function expireMissedNotes(now){
+  for(const n of game.notes){
+    if(!n.done&&n.t<now-game.missWindow){
+      n.done=true; game.counts.M++; game.combo=0; applyHp(game.diff.hp.miss); showMessage("MISS","#ff5c7a");
+    }
+  }
+}
+
+/* =====================================================================
+ * 12. 그리기
+ * ===================================================================== */
+function render(now){
+  const {laneWidth,hitY,width,height}=CONFIG, pps=CONFIG.pxPerSec*ui.speed;
+  ctx.clearRect(0,0,width,height);
+
+  for(let i=0;i<4;i++){
+    const x=i*laneWidth;
+    ctx.fillStyle=`rgba(255,255,255,${i%2?.025:.055})`; ctx.fillRect(x,0,laneWidth,height);
+    ctx.fillStyle="rgba(255,255,255,.08)"; ctx.fillRect(x,0,1,height);
+    if(game.laneFlash[i]>0){
+      const g=ctx.createLinearGradient(0,hitY-280,0,hitY);
+      g.addColorStop(0,"rgba(57,197,187,0)"); g.addColorStop(1,`rgba(57,197,187,${game.laneFlash[i]*.6})`);
+      ctx.fillStyle=g; ctx.fillRect(x,hitY-280,laneWidth,280);
+      game.laneFlash[i]=Math.max(0,game.laneFlash[i]-.06);
+    }
+  }
+  ctx.fillStyle="rgba(255,255,255,.08)"; ctx.fillRect(width-1,0,1,height);
+
+  ctx.save(); ctx.shadowColor="#39c5bb"; ctx.shadowBlur=14;
+  ctx.fillStyle="#39c5bb"; ctx.fillRect(0,hitY,width,4); ctx.restore();
+
+  for(const n of game.notes){
+    if(n.done) continue;
+    const y=hitY-((n.t-now)/1000)*pps;
+    if(y<-20||y>height+20) continue;
+    const x=n.l*laneWidth+6;
+    ctx.save(); ctx.shadowColor=LANE_COLORS[n.l]; ctx.shadowBlur=12;
+    ctx.fillStyle=LANE_COLORS[n.l]; ctx.beginPath(); ctx.roundRect(x,y-14,78,28,8); ctx.fill(); ctx.restore();
+    ctx.fillStyle="rgba(255,255,255,.5)"; ctx.beginPath(); ctx.roundRect(x+4,y-12,70,6,3); ctx.fill();
+  }
+
+  ctx.font="700 16px system-ui"; ctx.textAlign="center"; ctx.fillStyle="#cfeeee";
+  ["D","F","J","K"].forEach((k,i)=>ctx.fillText(k,i*laneWidth+45,hitY+34));
+
+  if(performance.now()<game.message.until){
+    ctx.font="800 26px system-ui"; ctx.fillStyle=game.message.color; ctx.fillText(game.message.text,180,300);
+  }
+  if(game.combo>1){
+    ctx.font="800 40px system-ui"; ctx.fillStyle="rgba(255,255,255,.85)"; ctx.fillText(game.combo,180,200);
+    ctx.font="12px system-ui"; ctx.fillText("COMBO",180,222);
+  }
+  const hp=Math.max(0,game.hp);
+  ctx.fillStyle="rgba(255,255,255,.15)"; ctx.fillRect(12,32,240,10);
+  ctx.fillStyle=hp>60?"#39c5bb":"#ff5c7a"; ctx.fillRect(12,32,240*hp/HP_MAX,10);
+  ctx.font="11px system-ui"; ctx.textAlign="left"; ctx.fillStyle="#fff";
+  ctx.fillText(`HP ${hp}/${HP_MAX} · ${ui.difficulty}`,14,58); ctx.textAlign="center";
+
+  $("hud-score").textContent="SCORE "+Math.round(game.score*game.diff.mult);
+  $("hud-speed").textContent="x"+ui.speed.toFixed(1)+" · "+(ui.offset>0?"+":"")+ui.offset+"ms";
+}
+
+/* =====================================================================
+ * 13. 입력 / 이벤트
+ * ===================================================================== */
+addEventListener("keydown",e=>{
+  if(ui.scene!=="game") return;
+  if(e.key==="Escape") return togglePause();
+  if(e.key==="m"||e.key==="M") return setSound(!sound.on);
+  if(e.key==="["){ setOffset(ui.offset-5); return; }
+  if(e.key==="]"){ setOffset(ui.offset+5); return; }
+  if(e.repeat||game.paused) return;
+  const lane=LANE_KEYS[e.key.toLowerCase()];
+  if(lane!==undefined){ pressLane(lane); e.preventDefault(); }
+  else if(e.key==="ArrowUp"){ setSpeed(Math.min(CONFIG.speed.max,ui.speed+CONFIG.speed.step)); e.preventDefault(); }
+  else if(e.key==="ArrowDown"){ setSpeed(Math.max(CONFIG.speed.min,ui.speed-CONFIG.speed.step)); e.preventDefault(); }
+});
+canvas.addEventListener("pointerdown",e=>{
+  const r=canvas.getBoundingClientRect();
+  pressLane(Math.min(3,Math.max(0,Math.floor((e.clientX-r.left)/r.width*4))));
+});
+$("start").onclick=startGame;
+$("again").onclick=()=>{ showScene("lobby"); renderLobby(); setNote(""); };
+$("gear").onclick=function(){ this.blur(); togglePause(); };
+$("resume").onclick=function(){ this.blur(); togglePause(); };
+$("quit").onclick=quitToLobby;
+$("speed-slider").oninput=function(){ setSpeed(+this.value); };
+$("pause-speed-slider").oninput=function(){ setSpeed(+this.value); };
+$("offset-slider").oninput=function(){ setOffset(+this.value); };
+$("pause-offset-slider").oninput=function(){ setOffset(+this.value); };
+$("mp3").onchange=function(){
+  const f=this.files[0]; if(!f) return;
+  const song=SONGS[ui.selectedSong];
+  if(song.userAudio) URL.revokeObjectURL(song.userAudio);
+  song.userAudio=URL.createObjectURL(f);
+  setNote("🎵 '"+f.name+"' 을(를) 이 곡의 음원으로 사용합니다."); renderLobby();
+};
+$("gif").onchange=function(){
+  const f=this.files[0]; if(!f) return;
+  const fr=new FileReader();
+  fr.onload=()=>{ SONGS[ui.selectedSong].gif=fr.result; setNote("선택한 곡에 배경을 적용했습니다."); };
+  fr.readAsDataURL(f);
+};
+document.querySelectorAll(".snd").forEach(btn=>{
+  btn.onclick=function(){
+    this.blur();
+    try{ if(sound.on&&game.mode==="yt"&&(game.playing||game.paused)&&yt.player.isMuted()){ yt.player.unMute(); return; } }catch(e){}
+    setSound(!sound.on);
+  };
+});
+
+/* =====================================================================
+ * 14. 시작
+ * ===================================================================== */
+(async function init(){
+  try{ if(await SupabaseStore.init()){ Storage=SupabaseStore; console.log("Supabase 연결됨"); } }
+  catch(e){ console.warn("Supabase 연결 실패 → 로컬 저장 사용",e); Storage=LocalStore; }
+  const s=await Storage.getSettings().catch(()=>({}))||{};
+  if(s.speed) setSpeed(s.speed); else setSpeed(CONFIG.speed.default);
+  setOffset(s.offset||0);
+  if(DIFFICULTIES[s.difficulty]) ui.difficulty=s.difficulty;
+  setSound(true); renderLobby();
+})();
+</script>
+</body>
+</html>
